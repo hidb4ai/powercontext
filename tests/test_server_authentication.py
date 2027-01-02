@@ -188,8 +188,17 @@ def test_identity_rotation_with_unchanged_size_and_mtime_applies_to_the_next_req
         assert (await provider.authenticate(request("first"))).subject.id == "first"
         before = path.stat()
         configure("other")
-        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-        assert path.stat().st_size == before.st_size
+        # Keep size and mtime fixed. On POSIX the rewrite can share the
+        # original ctime tick, so finish rotation before the first request.
+        async with asyncio.timeout(2):
+            while True:
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = path.stat()
+                if os.name != "posix" or after.st_ctime_ns != before.st_ctime_ns:
+                    break
+                await asyncio.sleep(0.001)
+        assert after.st_size == before.st_size
+        assert after.st_mtime_ns == before.st_mtime_ns
         with pytest.raises(AuthenticationRejectedError):
             await provider.authenticate(request("first"))
         current = await provider.authenticate(request("other"))
