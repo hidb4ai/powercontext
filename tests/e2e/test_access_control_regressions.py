@@ -320,6 +320,56 @@ def test_subscription_checks_cold_targets_independently_and_audits_denials(tmp_p
     asyncio.run(scenario())
 
 
+def test_sharing_uses_direct_grants_even_when_the_group_has_the_same_roles(tmp_path):
+    async def scenario():
+        group = GroupRef(type="group", id="team")
+        async with _server(tmp_path, group=group) as (_, client, _):
+            origin = await _scope(client)
+            target = (await client.get("/v1/scopes/default")).json()["scope_id"]
+            source = await client.post(f"/v1/scopes/{origin}/sources", json={"content": "Team decision"})
+            publisher = {"Authorization": "Bearer publisher"}
+            request = {"source_scope_id": origin, "targets": [{"scope_id": target}]}
+            share = {**request, "source_id": source.json()["source_id"]}
+
+            async def publish(payload):
+                response = await client.post("/v1/source-subscriptions", headers=publisher, json=payload)
+                assert response.status_code == 200, response.text
+                return response.json()["results"][0]
+
+            roles = [(origin, "scope.admin"), (origin, "scope.viewer"), (target, "scope.contributor")]
+            for scope, role in roles:
+                await _grant(client, scope, group.id, role, subject_type="group")
+            for payload in (share, request):
+                assert (await publish(payload))["reason"] == "access_denied"
+
+            grants = {role: await _grant(client, scope, "publisher", role) for scope, role in roles}
+            delivery = await publish(share)
+            assert delivery["status"] == "delivered", delivery
+            assert (await publish(share))["status"] == "existing"
+            assert (await publish(request))["subscription"]["revision"] == 1
+            change = {"scope_id": target, "expected_revision": 1, "rule": "related", "subject_id": "alice"}
+            revised = {**request, "targets": [change]}
+            revision = await publish(revised)
+            assert revision["subscription"]["revision"] == 2
+            assert (await publish(revised))["subscription"]["revision"] == 2
+
+            # The group still grants contribution, but cannot replace a revoked direct grant on replay.
+            contributor = grants["scope.contributor"]
+            revoked = await client.post(
+                "/v1/access/bindings/revoke",
+                json={
+                    "binding_id": contributor["binding_id"],
+                    "expected_version": contributor["version"],
+                    "idempotency_key": "revoke-direct-contribution",
+                },
+            )
+            assert revoked.status_code == 200, revoked.text
+            for payload in (share, revised):
+                assert (await publish(payload))["reason"] == "access_denied"
+
+    asyncio.run(scenario())
+
+
 def test_stop_subscription_accepts_direct_recipient_admin_despite_group_admin_on_origin(tmp_path):
     async def scenario():
         group = GroupRef(type="group", id="team")
@@ -330,16 +380,7 @@ def test_stop_subscription_accepts_direct_recipient_admin_despite_group_admin_on
             result = await client.post("/v1/source-subscriptions", json=request)
             assert result.json()["results"][0]["status"] == "subscribed", result.text
 
-            granted = await client.post(
-                "/v1/access/bindings/create",
-                json={
-                    "subject": {"type": "group", "id": group.id},
-                    "resource": {"type": "scope", "scope_id": origin},
-                    "role": "scope.admin",
-                    "idempotency_key": "group-origin-admin",
-                },
-            )
-            assert granted.status_code == 201, granted.text
+            await _grant(client, origin, group.id, "scope.admin", subject_type="group")
             path = f"/v1/scopes/{target}/source-subscriptions/{origin}/stop"
             recipient = {"Authorization": "Bearer recipient"}
             stop = {"expected_revision": 1}
@@ -845,14 +886,14 @@ def test_bootstrap_insert_conflict_reauthorizes_the_winning_receipt(tmp_path, mo
     asyncio.run(scenario())
 
 
-async def _grant(client, scope_id, principal, role, resource=None):
+async def _grant(client, scope_id, principal, role, resource=None, *, subject_type="user"):
     response = await client.post(
         "/v1/access/bindings/create",
         json={
-            "subject": {"type": "user", "id": principal},
+            "subject": {"type": subject_type, "id": principal},
             "resource": resource or {"type": "scope", "scope_id": scope_id},
             "role": role,
-            "idempotency_key": f"{principal}-{role}-{scope_id}",
+            "idempotency_key": f"{subject_type}-{principal}-{role}-{scope_id}",
         },
     )
     assert response.status_code == 201, response.text
