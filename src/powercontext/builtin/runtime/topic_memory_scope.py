@@ -28,14 +28,15 @@ from powercontext.builtin.inference.errors import (
     InferenceTimeoutError,
     InvalidInferenceOutputError,
 )
-from powercontext.builtin.persistence.cursors import SourceCursorRepository
+from powercontext.builtin.persistence.cursors import SourceCursorRepository, StoredSourceCursor
 from powercontext.builtin.persistence.database import AsyncDatabase
 from powercontext.builtin.persistence.errors import ArtifactProcessingClaimLostError, GenerationConflictError
 from powercontext.builtin.persistence.generation_sources import require_processing_enabled
 from powercontext.builtin.persistence.processing import ArtifactProcessingPendingRepository, lock_source_head
 from powercontext.builtin.persistence.processing_intents import ArtifactProcessingIntentRepository
 from powercontext.builtin.persistence.tables import SOURCE_JOURNAL_HEADS_TABLE, TOPIC_MEMORY_PROCESSING_TARGETS_TABLE
-from powercontext.builtin.persistence.topic_memory_recovery import observe_topic_memory_block
+from powercontext.builtin.persistence.topic_memory_budget import exhausted_reason, load_topic_memory_work_budget
+from powercontext.builtin.persistence.topic_memory_recovery import next_topic_retry, observe_topic_memory_block
 from powercontext.builtin.processing_diagnostics import (
     attach_diagnostics,
     diagnostics_of,
@@ -260,8 +261,7 @@ class TopicMemoryScopeProcessor:
         while True:
             async with self._database.transaction() as connection:
                 cursor = await self._cursors.load(connection, assignment.scope_id, assignment.binding_name)
-                state = SourceCursor() if cursor is None else cursor.cursor
-                source_after = state.sequence
+                source_after = 0 if cursor is None else cursor.cursor.sequence
                 if source_after >= target.source_through:
                     await lock_source_head(connection, assignment.scope_id)
                     await self._require_claim(connection, assignment)
@@ -274,20 +274,13 @@ class TopicMemoryScopeProcessor:
                 # Nothing else is locked here. Stop before selecting a window and calling a model for a
                 # Scope that another invocation has taken.
                 await self._require_claim(connection, assignment)
-                origin = await self._cursors.select_window(
-                    connection,
-                    assignment.scope_id,
-                    state,
-                    sources=self._selector.sources,
-                    binding_name=assignment.binding_name,
-                    head=target.source_through,
-                    limit=self._source_window_limit,
-                    enabled=self._independent_cursors,
-                )
+                origin = await self._select_origin(connection, assignment, target, cursor)
             generation = None if cursor is None else cursor.generation
-            if origin and (not origin.positions or (origin.attempts and origin.cursor.through > state.through)):
+            if origin and (
+                not origin.positions or (origin.attempts and cursor and origin.cursor.through > cursor.cursor.through)
+            ):
                 # Resume sparse suffixes, or drain newly registered work before retrying.
-                if origin.cursor == state:
+                if cursor and origin.cursor == cursor.cursor:
                     raise TopicMemoryGenerationError("invalid_window")
                 await self._checkpoint(assignment, target, generation, origin.cursor)
                 continue
@@ -297,6 +290,48 @@ class TopicMemoryScopeProcessor:
                 return result
             if final:
                 return replace(result, noop=not did_work)
+
+    async def _select_origin(
+        self,
+        connection: AsyncConnection,
+        assignment: ArtifactProcessingWorkAssignment,
+        target: TopicMemoryProcessingTarget,
+        cursor: StoredSourceCursor | None,
+    ) -> OriginWindow | None:
+        state = SourceCursor() if cursor is None else cursor.cursor
+        progress = state.progress
+        enabled = self._independent_cursors
+        if not enabled and progress and progress.through < target.source_through and progress.can_scan():
+            # After opting out, only an exhausted gap may need another page
+            # to reach independent work still inside this immutable target.
+            budget = await load_topic_memory_work_budget(
+                connection, assignment.scope_id, assignment.binding_name, state.sequence
+            )
+            enabled = budget is not None and bool(exhausted_reason(budget))
+        origin = await self._cursors.select_window(
+            connection,
+            assignment.scope_id,
+            state,
+            sources=self._selector.sources,
+            binding_name=assignment.binding_name,
+            head=target.source_through,
+            limit=self._source_window_limit,
+            enabled=enabled,
+        )
+        if not origin or not origin.attempts or origin.cursor.through > state.through:
+            return origin
+        # The shared selector orders retries by deadline. A Topic retry can
+        # also be terminal, independently of the other registered origins.
+        if cursor is None or progress is None or len(progress.pending) == 1:
+            return origin
+        retry = await next_topic_retry(connection, cursor)
+        if retry is None or retry == origin.origin_scope_id:
+            return origin
+        row = progress.pending[retry]
+        if row.retry_at > await cursor_time(connection):
+            return origin
+        limit = min(self._source_window_limit, row.batch_limit or self._source_window_limit)
+        return OriginWindow(state, retry, row.positions[:limit], row.attempts)
 
     async def _process_window(
         self,

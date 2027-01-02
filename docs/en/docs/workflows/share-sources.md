@@ -217,15 +217,17 @@ Later messages from the same origin wait behind the failed batch. Automatic retr
 
 **Diagnosis.** On a process that observes the scheduler, `GET /v1/scopes/{scope_id}/processing-status` and `POST /v1/stats` with `include_processing` show `retry_wait` when only delayed work remains. The earliest pending retry supplies `retry_failures`, `next_check_seconds` and `last_error_code`. An invocation failure takes precedence. Success on another origin does not clear the error. The response omits origin identifiers and model text. An API-only process without a Supervisor reports durable progress, with no executor observation.
 
-- Topic Memory can process several batches per run. It catches up when every position is complete. Use the Topic Memory recovery workflow for exhausted budgets.
-- All origins update one Profile. Even an unchanged result can consume inputs. Pending review pauses later batches. Approval or explicit rejection consumes only the reviewed batch. In free-form Profiles covering multiple facts, paraphrases may lose their link to a specific original. A late message can still overwrite a newer fact. Use `review_required` when messages can arrive out of order.
+- Topic Memory can process several batches per run. If the inventory group exhausts its budget, the orders group can still run, even on a later page within the same target if the cursor has room. When no other work can proceed, use the Topic Memory recovery workflow to retry the blocked batch.
+- All origins update one Profile. Even an unchanged result can consume inputs. Pending review pauses later batches. Approval or explicit rejection consumes only the reviewed batch. If purged evidence invalidates the candidate, its inputs stay pending. With generation enabled, the worker resumes its page after any of these outcomes without waiting for another cron run. In free-form Profiles covering multiple facts, paraphrases may lose their link to a specific original. A late message can still overwrite a newer fact. Use `review_required` when messages can arrive out of order.
 - Built-in Experience extracts candidates only from the receiving Scope’s own `task-outcome` records. Ordinary chat advances the cursor without calling the Experience model. Task Outcomes remain ineligible for sharing.
 
 A cursor tracks up to 64 unfinished origins and 256 explicit positions, subject to a serialized size
 limit. At capacity, new messages wait in the receiving journal. Upgrade all readers, writers and backup
 tools before processing shared references. To use mixed windows, set
 `RuntimeConfig(source_independent_cursors=False)`. The updated runtime finishes registered work
-before combining new messages. Older versions cannot read a cursor with outstanding gaps.
+before combining new messages. If the earliest gap in a per-origin Topic Memory run has exhausted its budget,
+the worker can still scan other origins up to the fixed target. The next target uses mixed windows.
+Older versions cannot read a cursor with outstanding gaps.
 
 ## Stop delivery or clear a message
 
@@ -249,7 +251,8 @@ print(api("POST", original + "/purge"))
 
 With [access control](scopes-and-access.md) enforced, sharing and creating or changing a subscription require
 `scope.admin` and `scope.read` on the original Scope and `scope.contribute` on the receiving Scope. Use direct
-bindings in the built-in relational authorization store in the same database. The background principal also
+bindings in the built-in relational authorization store in the same database. A matching group grant cannot
+substitute for or mask a direct grant. The background principal also
 needs read permission on the original Scope and contribution permission on the receiving Scope. A missing
 worker grant blocks delivery until restored. Either Scope administrator can stop the subscription.
 Only the original Scope administrator can purge.

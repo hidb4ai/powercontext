@@ -52,13 +52,46 @@ from powercontext.builtin.persistence.topic_memory_budget import (
 )
 
 
-def has_fresh_topic_work(cursor: StoredSourceCursor | None) -> bool:
-    """An exhausted origin cannot block other untried origins in this target."""
-    if cursor is None or cursor.cursor.progress is None:
-        return False
-    return any(
-        not row.attempts and row.first > cursor.cursor.sequence + 1 for row in cursor.cursor.progress.pending.values()
+async def next_topic_retry(
+    connection: AsyncConnection, cursor: StoredSourceCursor, *, for_update: bool = False
+) -> str | None:
+    """Choose a failed origin that still has an allowance, including an explicit reset."""
+    progress = cursor.cursor.progress
+    if progress is None:
+        return None
+    # A split cursor bounds the lookup to at most 64 frontiers. An attempt
+    # count alone cannot distinguish a recoverable error from a terminal one.
+    retries = {row.first - 1: key for key, row in progress.pending.items() if row.attempts}
+    if not retries:
+        return None
+    statement = select(BUDGETS).where(
+        BUDGETS.c.scope_id == cursor.scope_id,
+        BUDGETS.c.binding_name == cursor.binding_name,
+        BUDGETS.c.source_after.in_(retries.keys()),
     )
+    if for_update:
+        statement = statement.with_for_update()
+    for budget in (await connection.execute(statement)).mappings():
+        if exhausted_reason(budget):
+            del retries[budget["source_after"]]
+    return min(
+        retries.values(), key=lambda key: (progress.pending[key].retry_at, progress.pending[key].first), default=None
+    )
+
+
+async def has_remaining_topic_work(
+    connection: AsyncConnection, cursor: StoredSourceCursor | None, through: int, *, for_update: bool = False
+) -> bool:
+    """Only block the first exhausted position when the fixed target has no independent work."""
+    if cursor is None or (progress := cursor.cursor.progress) is None:
+        return False
+    if progress.through < through and progress.can_scan():
+        return True
+    if len(progress.pending) == 1:
+        return False
+    if any(not row.attempts and row.first > cursor.cursor.sequence + 1 for row in progress.pending.values()):
+        return True
+    return await next_topic_retry(connection, cursor, for_update=for_update) is not None
 
 
 async def topic_memory_status_snapshot(connection: AsyncConnection, scope_id: str, binding_name: str):
@@ -85,7 +118,7 @@ async def topic_memory_status_snapshot(connection: AsyncConnection, scope_id: st
         budget is not None
         and through > after
         and (reason := exhausted_reason(budget))
-        and not has_fresh_topic_work(cursor)
+        and not await has_remaining_topic_work(connection, cursor, through)
     ):
         row = (
             (
@@ -142,24 +175,29 @@ async def observe_topic_memory_block(
     row = await load_topic_memory_work_budget(connection, scope_id, binding_name, after)
     if row is None or not exhausted_reason(row):
         return None
-    if has_fresh_topic_work(cursor):
-        return None
+    target_query = select(TARGETS.c.source_through).where(
+        TARGETS.c.scope_id == scope_id, TARGETS.c.binding_name == binding_name
+    )
+    if cursor is not None and cursor.cursor.progress is not None:
+        target = await connection.scalar(target_query)
+        if target is not None and await has_remaining_topic_work(connection, cursor, target):
+            return None
     observed_attempt = row
     # Serialize observation with capture, begin, publication and explicit retry.
     await lock_source_head(connection, scope_id)
     cursor = await SourceCursorRepository().load(connection, scope_id, binding_name, for_update=True)
     after = 0 if cursor is None else cursor.cursor.sequence
     row = await load_topic_memory_work_budget(connection, scope_id, binding_name, after, for_update=True)
-    if row is None or not (reason := exhausted_reason(row)) or has_fresh_topic_work(cursor):
+    if row is None or not (reason := exhausted_reason(row)):
         return None
-    target = await connection.scalar(
-        select(TARGETS.c.source_through)
-        .where(TARGETS.c.scope_id == scope_id, TARGETS.c.binding_name == binding_name)
-        .with_for_update()
-    )
+    target = await connection.scalar(target_query.with_for_update())
     head = await connection.scalar(select(HEADS.c.position).where(HEADS.c.scope_id == scope_id).with_for_update())
     through = head if target is None else target
-    if through is None or through <= after:
+    if (
+        through is None
+        or through <= after
+        or await has_remaining_topic_work(connection, cursor, through, for_update=True)
+    ):
         return None
     existing = (
         (

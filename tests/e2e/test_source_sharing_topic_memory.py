@@ -37,6 +37,7 @@ from powercontext.builtin.inference import GenerationResult, InferenceTimeoutErr
 from powercontext.builtin.persistence.cursors import SourceCursorRepository
 from powercontext.builtin.persistence.processing_intents import ArtifactProcessingIntentRepository
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
+from powercontext.builtin.processing_status import ProcessingStatusInspector
 from powercontext.builtin.runtime import BuiltinConfig, InvalidRuntimeRequestError
 from powercontext.builtin.runtime.composition import open_builtin_contexts
 from powercontext.builtin.runtime.processing_contracts import (
@@ -44,6 +45,7 @@ from powercontext.builtin.runtime.processing_contracts import (
     ArtifactProcessingWorkAssignment,
 )
 from powercontext.builtin.runtime.topic_memory_processing import (
+    MAX_TOPIC_MEMORY_WINDOW_SOURCES,
     TopicMemoryAtomicPublisher,
     TopicMemoryProcessor,
     TopicMemoryWindowSelector,
@@ -298,7 +300,17 @@ def test_undated_backfills_extend_topic_history_without_resetting_the_newer_fact
     asyncio.run(run())
 
 
-async def _invoke(ctx, user, probe, *, enabled=True, request=True, output=None, probe_limit=None):
+async def _invoke(
+    ctx,
+    user,
+    probe,
+    *,
+    enabled=True,
+    request=True,
+    output=None,
+    probe_limit=None,
+    limit=MAX_TOPIC_MEMORY_WINDOW_SOURCES,
+):
     db, sources, topics = ctx.database, ctx.repositories.sources, ctx.repositories.topic_memories
     binding = TOPIC_MEMORY_SOURCE_WINDOW_BINDING
     async with db.transaction() as connection:
@@ -329,6 +341,7 @@ async def _invoke(ctx, user, probe, *, enabled=True, request=True, output=None, 
             db, sources, stages.estimator, context_window_tokens=100_000, input_tokens_limit=probe_limit
         ),
         independent_cursors=enabled,
+        source_window_limit=limit,
     )
     assert (await processor.process(assignment)).outcome.value == "succeeded"
 
@@ -407,6 +420,52 @@ def test_topic_origin_failure_retains_its_budget_and_allows_other_origins_after_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("limit", "enabled"), [(1, True), (2, True), (1, False)])
+def test_exhausted_topic_origin_leaves_later_pages_and_retries_runnable(limit, enabled):
+    class Probe(_Origins):
+        async def generate(self, value, /):
+            empty = await super().generate(value)
+            if self.messages.count(["Private note"]) == 1:
+                raise TopicMemoryGenerationError("invalid_topic_placeholder")
+            return empty
+
+    async def run():
+        async with open_builtin_contexts(BuiltinConfig(database=SQLiteConfig())) as ctx:
+            orders, user = await _scopes(ctx)
+            await _deliver(ctx, orders, user, _PLAN)
+            await ctx.records.create_source(user, "content", "Private note")
+            probe = Probe("source_complexity_limit")
+            recovery = TopicMemoryRecoveryService(ctx.database)
+            # The second origin is either beyond the first page or already registered.
+            for request in (True, False):
+                with pytest.raises(TopicMemoryGenerationError):
+                    await _invoke(ctx, user, probe, request=request, enabled=request or enabled, limit=limit)
+                status = await recovery.status(user)
+                assert (status.state, status.source_cursor, status.target_source_through) == ("pending", 0, 2)
+                async with ctx.database.transaction() as connection:
+                    report = await ProcessingStatusInspector().status(connection, user, "topic-memory")
+                    assert report.block is None
+            assert probe.messages == [[_PLAN], ["Private note"]]
+
+            # New input cannot extend the fixed target or suppress the first origin's block.
+            await ctx.records.create_source(user, "content", "Next target")
+            with pytest.raises(ArtifactProcessingBlockedError):
+                await _invoke(ctx, user, probe, request=False, enabled=enabled, limit=limit)
+            assert probe.messages == [[_PLAN], ["Private note"], ["Private note"]]
+            status = await recovery.status(user)
+            assert status.block and status.block.source_after == 0 and status.block.attempts == 1
+            assert status.target_source_through == 2
+            await recovery.retry(user, status.block.block_id)
+            probe.failure = None
+            await _deliver(ctx, orders, user, _DONE)
+            await _invoke(ctx, user, probe, request=False, enabled=enabled, limit=2)
+            fresh = [["Next target"], [_DONE]] if enabled else [["Next target", _DONE]]
+            assert probe.messages[3:] == [[_PLAN], *fresh]
+            assert (await recovery.status(user)).state == "idle"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("tight_probe", [False, True])
 def test_topic_publication_preserves_sparse_evidence_ids_across_purge_and_budget_splits(tight_probe):
     class Probe(_Origins):
@@ -449,7 +508,6 @@ def test_topic_worker_timeout_is_charged_to_the_active_origin_not_an_earlier_gap
         record_topic_memory_work_failure,
     )
     from powercontext.builtin.persistence.topic_memory_recovery import read_topic_memory_processing_status
-    from powercontext.builtin.processing_status import ProcessingStatusInspector
 
     async def run():
         async with open_builtin_contexts(BuiltinConfig(database=SQLiteConfig())) as ctx:
