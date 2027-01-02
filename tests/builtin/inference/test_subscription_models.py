@@ -341,11 +341,10 @@ from pathlib import Path
 if sys.argv[1:] == ["auth", "status"]:
     print(json.dumps({{"authMethod":"claude.ai"}}))
 else:
-    # The parent can cancel as soon as the marker exists. Publish only the complete PID.
-    marker = Path({str(record)!r})
-    pending = marker.with_suffix(".tmp")
-    pending.write_text(str(os.getpid()))
-    pending.replace(marker)
+    target = Path({str(record)!r})
+    ready = target.with_suffix(".tmp")
+    ready.write_text(str(os.getpid()))
+    ready.rename(target)
     time.sleep(300)
 """)
 
