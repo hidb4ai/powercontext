@@ -121,3 +121,68 @@ def test_profile_respects_retry_deadline_and_stops_for_review(tmp_path, monkeypa
                 assert policy is not None and policy.pending_candidate_id is not None
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject", "purge", "overlap", "manual", "disabled"])
+def test_profile_review_resumes_only_the_registered_background_page(tmp_path, decision):
+    from tests.e2e.test_profile_origin_cursor import _deliver as deliver_for_review
+    from tests.e2e.test_profile_origin_cursor import _Profile as RecordingProfile
+
+    async def run():
+        config = _config(tmp_path / "profile-review.db")
+        binding = FAMILY_BINDINGS["profile"]
+        intents = ArtifactProcessingIntentRepository()
+        async with open_builtin_runtime(config, dispatch_processing=False) as runtime:
+            origin, user, _ = await deliver_for_review(runtime, review=True)
+
+        async with open_builtin_contexts(config) as ctx:
+            generator = RecordingProfile()
+            ctx.profiles.generator = generator
+            review = ctx.review(user)
+
+            async def pending():
+                async with ctx.database.transaction() as conn:
+                    assert not await intents.scan_schedule(conn, binding)
+                policy = await ctx.profiles.get_policy(user)
+                assert policy.pending_candidate_id is not None
+                return policy.pending_candidate_id
+
+            if decision == "manual":
+                await ctx.profiles.flush(user)
+            else:
+                async with ctx.database.transaction() as conn:
+                    await intents.request(conn, user, binding)
+                await process_family_invocation(ctx, await _take(ctx, user, "profile"), config=config)
+            candidate = await pending()
+            assert generator.batches == [["Friday", "Morning"]]
+            # Input beyond the registered page must wait for the next scheduled scan.
+            await ctx.records.create_source(user, "content", "Next page")
+            if decision == "purge":
+                await ctx.source_sharing.purge(origin, "content", "weekday")
+            elif decision == "overlap":
+                async with ctx.database.transaction() as conn:
+                    await intents.request(conn, user, binding)
+            elif decision == "disabled":
+                policy = await ctx.profiles.get_policy(user)
+                await ctx.profiles.put_policy(user, generation_enabled=False, expected_version=policy.version)
+            if decision == "reject":
+                await review.reject(candidate, 1, "Temporary")
+            else:
+                result = await review.approve(candidate, 1)
+                if decision == "purge":
+                    assert result.decision_reason == "source_input_unavailable"
+                    await process_family_invocation(ctx, await _take(ctx, user, "profile"), config=config)
+                    assert generator.batches[-1] == ["Morning"]
+                    await review.reject(await pending(), 1, "Temporary")
+            if decision not in {"manual", "disabled"}:
+                work = await _take(ctx, user, "profile")
+                assert work.claimed_request_generation == (3 if decision == "purge" else 2)
+                await process_family_invocation(ctx, work, config=config)
+                assert generator.batches[-1] == ["Tea"]
+                await review.reject(await pending(), 1, "Temporary")
+            async with ctx.database.transaction() as conn:
+                assert not await intents.scan_schedule(conn, binding)
+                stored = await ctx.repositories.cursors.load(conn, user, binding)
+                assert stored is not None and stored.cursor.sequence == (1 if decision in {"manual", "disabled"} else 3)
+
+    asyncio.run(run())

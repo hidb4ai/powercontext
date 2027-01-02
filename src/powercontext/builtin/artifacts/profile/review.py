@@ -92,12 +92,21 @@ async def decide_profile(service, connection, preview, expected_version, *, reas
         raise BaseValueConflictError("profile_candidate", (service._scope_id,))
     cursors = SourceCursorRepository()
     cursor = await cursors.load(connection, service._scope_id, PROFILE_SOURCE_WINDOW_BINDING, for_update=True)
-    next_state = _reviewed_cursor(service._scope_id, SourceCursor() if cursor is None else cursor.cursor, proposal)
+    state = SourceCursor() if cursor is None else cursor.cursor
+    next_state = _reviewed_cursor(service._scope_id, state, proposal)
     await policies.update(connection, policy, pending_candidate_id=None)
+    # Review pauses a worker's registered page. Lost evidence reopens the original
+    # batch, while approval and explicit rejection consume its frozen prefix.
+    progress = next_state.progress if inputs_available else state.progress
+    intent = await intents.mark_dirty(connection, service._scope_id, PROFILE_SOURCE_WINDOW_BINDING)
+    if (
+        policy.generation_enabled
+        and progress is not None
+        and progress.background
+        and intent.requested_generation == intent.handled_generation
+    ):
+        await intents.request(connection, service._scope_id, PROFILE_SOURCE_WINDOW_BINDING)
     if not inputs_available:
-        # A rejected decision consumes its window. Loss of an input instead
-        # requires fresh evidence from this same cursor, even after a restart.
-        await intents.mark_dirty(connection, service._scope_id, PROFILE_SOURCE_WINDOW_BINDING)
         return await service._candidates.reject(
             connection, service._scope_id, candidate_id, expected_version, "source_input_unavailable"
         )
@@ -147,7 +156,6 @@ async def decide_profile(service, connection, preview, expected_version, *, reas
         next_state,
         expected_generation=None if cursor is None else cursor.generation,
     )
-    await intents.mark_dirty(connection, service._scope_id, PROFILE_SOURCE_WINDOW_BINDING)
     return result
 
 
